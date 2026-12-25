@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sctk::reexports::client::protocol::wl_display::WlDisplay;
+use sctk::reexports::client::protocol::wl_shm;
 use sctk::reexports::client::protocol::wl_surface::WlSurface;
 use sctk::reexports::client::{Proxy, QueueHandle};
 
@@ -13,6 +14,10 @@ use sctk::compositor::{CompositorState, Region, SurfaceData};
 use sctk::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use sctk::shell::xdg::window::{Window as SctkWindow, WindowDecorations};
 use sctk::shell::WaylandSurface;
+use sctk::shm::slot::{Buffer, SlotPool};
+use wayland_protocols::xdg::toplevel_icon::v1::client::{
+    xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1, xdg_toplevel_icon_v1::XdgToplevelIconV1,
+};
 
 use tracing::warn;
 
@@ -37,6 +42,43 @@ use super::{ActiveEventLoop, WaylandError, WindowId};
 pub(crate) mod state;
 
 pub use state::WindowState;
+
+fn update_icon(
+    window: &SctkWindow,
+    manager: Option<&XdgToplevelIconManagerV1>,
+    queue: &QueueHandle<WinitState>,
+    pool: &Mutex<SlotPool>,
+    stored: &Mutex<Option<(XdgToplevelIconV1, Buffer)>>,
+    icon: Option<PlatformIcon>,
+) {
+    let Some(manager) = manager else { return };
+    let mut stored = stored.lock().unwrap();
+    let Some(icon) = icon else {
+        manager.set_icon(window.xdg_toplevel(), None);
+        if let Some((old, _)) = stored.take() {
+            old.destroy();
+        }
+        return;
+    };
+    if icon.width == 0 || icon.width != icon.height || icon.width > i32::MAX as u32 / 4 {
+        warn!("Wayland window icon must be a non-empty square");
+        return;
+    }
+    let size = icon.width as i32;
+    let mut pool = pool.lock().unwrap();
+    let Ok((buffer, canvas)) = pool.create_buffer(size, size, size * 4, wl_shm::Format::Argb8888)
+    else {
+        warn!("Failed to allocate Wayland window icon");
+        return;
+    };
+    super::types::icon_pixels::write_argb(&icon.rgba, canvas);
+    let next = manager.create_icon(queue, sctk::globals::GlobalData);
+    next.add_buffer(buffer.wl_buffer(), 1);
+    manager.set_icon(window.xdg_toplevel(), Some(&next));
+    if let Some((old, _)) = stored.replace((next, buffer)) {
+        old.destroy();
+    }
+}
 
 /// The Wayland window.
 pub struct Window {
@@ -76,6 +118,10 @@ pub struct Window {
 
     /// The event sink to deliver synthetic events.
     window_events_sink: Arc<Mutex<EventSink>>,
+
+    icon_manager: Option<XdgToplevelIconManagerV1>,
+    icon_pool: Arc<Mutex<SlotPool>>,
+    icon: Mutex<Option<(XdgToplevelIconV1, Buffer)>>,
 }
 
 impl Window {
@@ -92,6 +138,8 @@ impl Window {
         let compositor = state.compositor_state.clone();
         let xdg_activation =
             state.xdg_activation.as_ref().map(|activation_state| activation_state.global().clone());
+        let icon_manager = state.icon_manager.as_ref().map(|manager| manager.0.clone());
+        let icon_pool = state.custom_cursor_pool.clone();
         let display = event_loop_window_target.connection.display();
 
         let size: Size = attributes.inner_size.unwrap_or(LogicalSize::new(800., 600.).into());
@@ -179,6 +227,16 @@ impl Window {
             xdg_activation.activate(token.token, &surface);
         }
 
+        let icon = Mutex::new(None);
+        update_icon(
+            &window,
+            icon_manager.as_ref(),
+            &queue_handle,
+            &icon_pool,
+            &icon,
+            attributes.window_icon.map(|icon| icon.inner),
+        );
+
         // XXX Do initial commit.
         window.commit();
 
@@ -229,6 +287,9 @@ impl Window {
             event_loop_awakener,
             window_requests,
             window_events_sink,
+            icon_manager,
+            icon_pool,
+            icon,
         })
     }
 
@@ -430,7 +491,17 @@ impl Window {
     pub fn set_window_level(&self, _level: WindowLevel) {}
 
     #[inline]
-    pub(crate) fn set_window_icon(&self, _window_icon: Option<PlatformIcon>) {}
+    pub(crate) fn set_window_icon(&self, window_icon: Option<PlatformIcon>) {
+        update_icon(
+            &self.window,
+            self.icon_manager.as_ref(),
+            &self.queue_handle,
+            &self.icon_pool,
+            &self.icon,
+            window_icon,
+        );
+        self.window.commit();
+    }
 
     #[inline]
     pub fn set_minimized(&self, minimized: bool) {
@@ -717,6 +788,9 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        if let Some((icon, _)) = self.icon.lock().unwrap().take() {
+            icon.destroy();
+        }
         self.window_requests.closed.store(true, Ordering::Relaxed);
         self.event_loop_awakener.ping();
     }
