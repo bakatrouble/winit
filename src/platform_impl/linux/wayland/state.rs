@@ -12,6 +12,7 @@ use sctk::reexports::client::protocol::wl_surface::WlSurface;
 use sctk::reexports::client::{Connection, Proxy, QueueHandle};
 
 use sctk::compositor::{CompositorHandler, CompositorState};
+use sctk::data_device_manager::{data_device::DataDevice, DataDeviceManagerState};
 use sctk::output::{OutputHandler, OutputState};
 use sctk::registry::{ProvidesRegistryState, RegistryState};
 use sctk::seat::pointer::ThemedPointer;
@@ -53,6 +54,9 @@ pub struct WinitState {
 
     /// The seat state responsible for all sorts of input.
     pub seat_state: SeatState,
+
+    pub data_device_manager: Option<DataDeviceManagerState>,
+    pub data_devices: AHashMap<ObjectId, DataDevice>,
 
     /// The shm for software buffers, such as cursors.
     pub shm: Shm,
@@ -142,6 +146,12 @@ impl WinitState {
         let monitors = output_state.outputs().map(MonitorHandle::new).collect();
 
         let seat_state = SeatState::new(globals, queue_handle);
+        let data_device_manager = DataDeviceManagerState::bind(globals, queue_handle).ok();
+        let data_devices = seat_state.seats().filter_map(|seat| {
+            data_device_manager.as_ref().map(|manager| {
+                (seat.id(), manager.get_data_device(queue_handle, &seat))
+            })
+        }).collect();
 
         let mut seats = AHashMap::default();
         for seat in seat_state.seats() {
@@ -164,6 +174,8 @@ impl WinitState {
             subcompositor_state: subcompositor_state.map(Arc::new),
             output_state,
             seat_state,
+            data_device_manager,
+            data_devices,
             shm,
             custom_cursor_pool,
 

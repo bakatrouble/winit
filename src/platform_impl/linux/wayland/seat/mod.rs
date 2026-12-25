@@ -202,9 +202,12 @@ impl SeatHandler for WinitState {
     fn new_seat(
         &mut self,
         _connection: &Connection,
-        _queue_handle: &QueueHandle<Self>,
+        queue_handle: &QueueHandle<Self>,
         seat: WlSeat,
     ) {
+        if let Some(manager) = &self.data_device_manager {
+            self.data_devices.insert(seat.id(), manager.get_data_device(queue_handle, &seat));
+        }
         self.seats.insert(seat.id(), WinitSeatState::new());
     }
 
@@ -214,6 +217,7 @@ impl SeatHandler for WinitState {
         _queue_handle: &QueueHandle<Self>,
         seat: WlSeat,
     ) {
+        self.data_devices.remove(&seat.id());
         let _ = self.seats.remove(&seat.id());
         self.on_keyboard_destroy(&seat.id());
     }
